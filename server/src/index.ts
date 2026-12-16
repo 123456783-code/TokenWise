@@ -2,12 +2,11 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import OpenAI from "openai";
 
 dotenv.config({ path: "server/.env" });
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000;
 
 app.use(cors());
 app.use(express.json({ limit: "20kb" }));
@@ -36,9 +35,9 @@ type Workload = {
   batchEligiblePercent: number;
 };
 
-// All prices below are provisional illustrative demo values.
-// Replace them with verified official pricing before production use.
-// Prices are USD per million tokens.
+type OptimizationOptions = {
+  simulateCommittedCapacity?: boolean;
+};
 
 const modelCatalog: Record<string, ModelDetails> = {
   "GPT-4o": {
@@ -49,14 +48,13 @@ const modelCatalog: Record<string, ModelDetails> = {
   "GPT-4o mini": {
     provider: "OpenAI",
     pricing: { input: 0.15, output: 0.6 },
-    tier: "Small",
+    tier: "Mid-tier",
   },
   o3: {
     provider: "OpenAI",
     pricing: { input: 2, output: 8 },
     tier: "Mid-tier",
   },
-
   "Claude Opus": {
     provider: "Anthropic",
     pricing: { input: 15, output: 75 },
@@ -72,7 +70,6 @@ const modelCatalog: Record<string, ModelDetails> = {
     pricing: { input: 0.8, output: 4 },
     tier: "Small",
   },
-
   "Gemini Pro": {
     provider: "Google",
     pricing: { input: 1.25, output: 10 },
@@ -88,7 +85,6 @@ const modelCatalog: Record<string, ModelDetails> = {
     pricing: { input: 0.1, output: 0.4 },
     tier: "Small",
   },
-
   "Mistral Large": {
     provider: "Mistral",
     pricing: { input: 2, output: 6 },
@@ -104,7 +100,6 @@ const modelCatalog: Record<string, ModelDetails> = {
     pricing: { input: 0.1, output: 0.3 },
     tier: "Small",
   },
-
   "DeepSeek Reasoner": {
     provider: "DeepSeek",
     pricing: { input: 0.55, output: 2.19 },
@@ -120,7 +115,6 @@ const modelCatalog: Record<string, ModelDetails> = {
     pricing: { input: 0.14, output: 0.28 },
     tier: "Small",
   },
-
   "Llama 3.3 70B": {
     provider: "Groq",
     pricing: { input: 0.59, output: 0.79 },
@@ -153,15 +147,18 @@ const qualityRequirements = [
   "Cheapest that works",
 ];
 
-// Optimization assumptions.
-// These are demo assumptions, not guaranteed provider discounts.
-
 const OPTIMIZATION = {
-  cacheDiscount: 0.9,
-  batchDiscount: 0.5,
   routingShare: 0.2,
   capacityDiscount: 0.2,
 };
+
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+
+const rateLimitStore = new Map<
+  string,
+  { count: number; resetAt: number }
+>();
 
 function isValidNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -171,20 +168,44 @@ function round(value: number, decimals = 4): number {
   return Number(value.toFixed(decimals));
 }
 
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const existing = rateLimitStore.get(ip);
+
+  if (!existing || now >= existing.resetAt) {
+    rateLimitStore.set(ip, {
+      count: 1,
+      resetAt: now + RATE_LIMIT_WINDOW_MS,
+    });
+    return true;
+  }
+
+  if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return false;
+  }
+
+  existing.count += 1;
+  return true;
+}
+
+function getClientIP(req: express.Request): string {
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+
 function calculateCost(
   workload: Workload,
   modelName: string
 ): { inputCost: number; outputCost: number; totalCost: number } {
-  const pricing = modelCatalog[modelName].pricing;
+  const model = modelCatalog[modelName];
 
   const inputCost =
     (workload.inputTokens / 1_000_000) *
-    pricing.input *
+    model.pricing.input *
     workload.requests;
 
   const outputCost =
     (workload.outputTokens / 1_000_000) *
-    pricing.output *
+    model.pricing.output *
     workload.requests;
 
   return {
@@ -199,7 +220,18 @@ function validateWorkload(workload: Workload): string | null {
     return "Invalid workload entry.";
   }
 
-  if (typeof workload.model !== "string" || !modelCatalog[workload.model]) {
+  if (typeof workload.id !== "string" || workload.id.length > 100) {
+    return "Each workload must have a valid ID.";
+  }
+
+  if (typeof workload.provider !== "string") {
+    return "Please provide a valid provider.";
+  }
+
+  if (
+    typeof workload.model !== "string" ||
+    !modelCatalog[workload.model]
+  ) {
     return `Unknown model: ${workload.model}`;
   }
 
@@ -219,10 +251,13 @@ function validateWorkload(workload: Workload): string | null {
 
   if (
     workload.requests <= 0 ||
+    workload.requests > 1_000_000_000 ||
     workload.inputTokens < 0 ||
-    workload.outputTokens < 0
+    workload.outputTokens < 0 ||
+    workload.inputTokens > 100_000_000 ||
+    workload.outputTokens > 100_000_000
   ) {
-    return "Requests must be greater than zero and token counts cannot be negative.";
+    return "Requests and token counts are outside the accepted range.";
   }
 
   if (
@@ -245,9 +280,6 @@ function validateWorkload(workload: Workload): string | null {
   return null;
 }
 
-// Select a lower-cost model from the same provider,
-// while respecting the user's selected quality requirement.
-
 function getAllowedTiers(qualityRequirement: string): string[] {
   if (qualityRequirement === "Must stay frontier") {
     return ["Flagship"];
@@ -262,10 +294,18 @@ function getAllowedTiers(qualityRequirement: string): string[] {
 
 function getDowngradeModel(workload: Workload): string {
   const allowedTiers = getAllowedTiers(workload.qualityRequirement);
+  const currentTier = modelCatalog[workload.model].tier;
+
+  if (!allowedTiers.includes(currentTier)) {
+    return workload.model;
+  }
+
+  const originalCost = calculateCost(workload, workload.model).totalCost;
 
   const candidates = Object.entries(modelCatalog)
     .filter(
-      ([, details]) =>
+      ([name, details]) =>
+        name !== workload.model &&
         details.provider === workload.provider &&
         allowedTiers.includes(details.tier)
     )
@@ -273,40 +313,27 @@ function getDowngradeModel(workload: Workload): string {
       name,
       cost: calculateCost(workload, name).totalCost,
     }))
+    .filter((candidate) => candidate.cost < originalCost)
     .sort((a, b) => a.cost - b.cost);
 
-  if (candidates.length === 0) {
-    return workload.model;
-  }
-
-  const currentTier = modelCatalog[workload.model].tier;
-
-  // Do not silently downgrade a model when the current model
-  // already falls outside the user's selected quality requirement.
-  if (!allowedTiers.includes(currentTier)) {
-    return workload.model;
-  }
-
-  return candidates[0].name;
+  return candidates.length > 0 ? candidates[0].name : workload.model;
 }
-
-// Find a cheaper model from another provider with the same tier.
-// This represents an illustrative routing alternative.
 
 function getRoutingModel(
   workload: Workload,
   selectedModel: string
 ): string | null {
-  const selectedTier = modelCatalog[selectedModel].tier;
-
+  const selectedDetails = modelCatalog[selectedModel];
   const selectedCost = calculateCost(workload, selectedModel).totalCost;
+  const allowedTiers = getAllowedTiers(workload.qualityRequirement);
 
   const candidates = Object.entries(modelCatalog)
     .filter(
       ([name, details]) =>
         name !== selectedModel &&
-        details.provider !== modelCatalog[selectedModel].provider &&
-        details.tier === selectedTier
+        details.provider !== selectedDetails.provider &&
+        details.tier === selectedDetails.tier &&
+        allowedTiers.includes(details.tier)
     )
     .map(([name]) => ({
       name,
@@ -318,14 +345,12 @@ function getRoutingModel(
   return candidates.length > 0 ? candidates[0].name : null;
 }
 
-// Calculate baseline and optimized costs.
-// Each saving is applied sequentially to the remaining spend.
-// This avoids counting the same dollar of savings twice.
-
-function optimizeWorkload(workload: Workload) {
+function optimizeWorkload(
+  workload: Workload,
+  options: OptimizationOptions = {}
+) {
   const original = calculateCost(workload, workload.model);
 
-  // Step 1: Model downgrade.
   const recommendedModel = getDowngradeModel(workload);
   const downgraded = calculateCost(workload, recommendedModel);
 
@@ -334,58 +359,47 @@ function optimizeWorkload(workload: Workload) {
     original.totalCost - downgraded.totalCost
   );
 
-  // Step 2: Prompt caching.
-  // Assumption: 90% discount on the repeated input-prefix portion.
-  const cacheEligibleInputCost =
-    downgraded.inputCost * (workload.repeatedPrefixPercent / 100);
+  let remainingCost = downgraded.totalCost;
 
-  const cachingSavings =
-    cacheEligibleInputCost * OPTIMIZATION.cacheDiscount;
+  const cachingSavings = 0;
+  const batchSavings = 0;
 
-  const afterCaching = Math.max(
-    0,
-    downgraded.totalCost - cachingSavings
-  );
-
-  // Step 3: Batch processing.
-  // Assumption: 50% discount on the eligible share of remaining spend.
-  const batchSavings =
-    afterCaching *
-    (workload.batchEligiblePercent / 100) *
-    OPTIMIZATION.batchDiscount;
-
-  const afterBatch = Math.max(0, afterCaching - batchSavings);
-
-  // Step 4: Routing.
-  // Route 20% of traffic to a cheaper same-tier alternative, if available.
   const routingModel = getRoutingModel(workload, recommendedModel);
 
   let routingSavings = 0;
 
-  if (routingModel) {
-    const alternativeCost = calculateCost(workload, routingModel).totalCost;
+  if (routingModel && downgraded.totalCost > 0) {
+    const alternativeCost = calculateCost(
+      workload,
+      routingModel
+    ).totalCost;
 
-    const routingDifference = Math.max(
+    const priceDifference = Math.max(
       0,
       downgraded.totalCost - alternativeCost
     );
 
-    const routingShareSavings =
-      (routingDifference / Math.max(downgraded.totalCost, 0.000001)) *
-      afterBatch *
+    const percentageDifference =
+      priceDifference / downgraded.totalCost;
+
+    routingSavings =
+      remainingCost *
+      percentageDifference *
       OPTIMIZATION.routingShare;
 
-    routingSavings = Math.min(afterBatch, routingShareSavings);
+    routingSavings = Math.min(remainingCost, routingSavings);
   }
 
-  const afterRouting = Math.max(0, afterBatch - routingSavings);
+  remainingCost = Math.max(0, remainingCost - routingSavings);
 
-  // Step 5: Committed capacity.
-  // Illustrative 20% discount on the remaining spend.
-  const capacitySavings =
-    afterRouting * OPTIMIZATION.capacityDiscount;
+  const committedCapacityEnabled =
+    options.simulateCommittedCapacity === true;
 
-  const optimizedCost = Math.max(0, afterRouting - capacitySavings);
+  const capacitySavings = committedCapacityEnabled
+    ? remainingCost * OPTIMIZATION.capacityDiscount
+    : 0;
+
+  const optimizedCost = Math.max(0, remainingCost - capacitySavings);
 
   const totalSavings = Math.max(
     0,
@@ -397,7 +411,11 @@ function optimizeWorkload(workload: Workload) {
     provider: workload.provider,
     originalModel: workload.model,
     recommendedModel,
+    recommendedProvider: modelCatalog[recommendedModel].provider,
     routingModel,
+    routingProvider: routingModel
+      ? modelCatalog[routingModel].provider
+      : null,
     tier: modelCatalog[recommendedModel].tier,
     taskType: workload.taskType,
     qualityRequirement: workload.qualityRequirement,
@@ -406,29 +424,25 @@ function optimizeWorkload(workload: Workload) {
     outputTokens: workload.outputTokens,
     repeatedPrefixPercent: workload.repeatedPrefixPercent,
     batchEligiblePercent: workload.batchEligiblePercent,
-
     inputCost: round(original.inputCost, 6),
     outputCost: round(original.outputCost, 6),
     monthlyCost: round(original.totalCost, 6),
     yearlyCost: round(original.totalCost * 12, 6),
-
     modelSavings: round(modelSavings, 6),
     cachingSavings: round(cachingSavings, 6),
     batchSavings: round(batchSavings, 6),
     routingSavings: round(routingSavings, 6),
     capacitySavings: round(capacitySavings, 6),
-
     optimizedMonthlyCost: round(optimizedCost, 6),
     optimizedYearlyCost: round(optimizedCost * 12, 6),
     monthlySavings: round(totalSavings, 6),
     annualSavings: round(totalSavings * 12, 6),
-
     optimizationDetails: {
       modelDowngrade: recommendedModel !== workload.model,
-      cachingApplied: workload.repeatedPrefixPercent > 0,
-      batchApplied: workload.batchEligiblePercent > 0,
-      routingApplied: routingModel !== null,
-      committedCapacityApplied: true,
+      cachingApplied: false,
+      batchApplied: false,
+      routingApplied: routingSavings > 0,
+      committedCapacityApplied: committedCapacityEnabled,
     },
   };
 }
@@ -467,7 +481,210 @@ function calculateWorkload(workload: Workload) {
   };
 }
 
-// Health checks
+// --------------------------------------------------
+// FREE NATURAL-LANGUAGE WORKLOAD PARSER
+// --------------------------------------------------
+
+function extractNumber(
+  text: string,
+  patterns: RegExp[]
+): number | null {
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+
+    if (match?.[1]) {
+      const value = Number(match[1].replace(/,/g, ""));
+
+      if (Number.isFinite(value)) {
+        return value;
+      }
+    }
+  }
+
+  return null;
+}
+
+function detectModel(text: string): string | null {
+  const normalized = text.toLowerCase();
+
+  const modelPatterns: [RegExp, string][] = [
+    [/gpt[\s-]*4o[\s-]*mini/i, "GPT-4o mini"],
+    [/gpt[\s-]*4o/i, "GPT-4o"],
+    [/\bo3\b/i, "o3"],
+    [/claude\s*opus/i, "Claude Opus"],
+    [/claude\s*sonnet/i, "Claude Sonnet"],
+    [/claude\s*haiku/i, "Claude Haiku"],
+    [/gemini\s*flash\s*lite/i, "Gemini Flash Lite"],
+    [/gemini\s*flash/i, "Gemini Flash"],
+    [/gemini\s*pro/i, "Gemini Pro"],
+    [/mistral\s*large/i, "Mistral Large"],
+    [/mistral\s*medium/i, "Mistral Medium"],
+    [/mistral\s*small/i, "Mistral Small"],
+    [/deepseek\s*reasoner/i, "DeepSeek Reasoner"],
+    [/deepseek\s*chat/i, "DeepSeek Chat"],
+    [/deepseek\s*coder/i, "DeepSeek Coder"],
+    [/llama\s*3\.3\s*70b/i, "Llama 3.3 70B"],
+    [/llama\s*3\.1\s*70b/i, "Llama 3.1 70B"],
+    [/llama\s*3\.1\s*8b/i, "Llama 3.1 8B"],
+  ];
+
+  for (const [pattern, model] of modelPatterns) {
+    if (pattern.test(normalized)) {
+      return model;
+    }
+  }
+
+  return null;
+}
+
+function detectProvider(text: string): string | null {
+  const normalized = text.toLowerCase();
+
+  const providers = [
+    { pattern: /\bopenai\b/i, name: "OpenAI" },
+    { pattern: /\banthropic\b/i, name: "Anthropic" },
+    { pattern: /\bgoogle\b|\bgemini\b/i, name: "Google" },
+    { pattern: /\bmistral\b/i, name: "Mistral" },
+    { pattern: /\bdeepseek\b/i, name: "DeepSeek" },
+    { pattern: /\bgroq\b|\bllama\b/i, name: "Groq" },
+  ];
+
+  for (const provider of providers) {
+    if (provider.pattern.test(normalized)) {
+      return provider.name;
+    }
+  }
+
+  return null;
+}
+
+function detectTaskType(text: string): string {
+  const normalized = text.toLowerCase();
+
+  if (/classification|classify|categorize|extract|extraction/.test(normalized)) {
+    return "Classification / Extraction";
+  }
+
+  if (/summari[sz]|summary|summarisation/.test(normalized)) {
+    return "Summarisation";
+  }
+
+  if (/code generation|coding|write code|generate code|programming/.test(normalized)) {
+    return "Code Generation";
+  }
+
+  if (/\brag\b|question answering|knowledge base|document question/.test(normalized)) {
+    return "RAG / Q&A";
+  }
+
+  if (/agentic|multi.step|multiple tools|autonomous agent/.test(normalized)) {
+    return "Agentic / Multi-step";
+  }
+
+  return "Chat";
+}
+
+function detectQuality(text: string): string {
+  const normalized = text.toLowerCase();
+
+  if (/must stay frontier|frontier quality|highest quality|best quality/.test(normalized)) {
+    return "Must stay frontier";
+  }
+
+  if (/cheapest|lowest cost|minimum cost|budget friendly/.test(normalized)) {
+    return "Cheapest that works";
+  }
+
+  return "Good enough is fine";
+}
+
+function parseWorkloadDescription(description: string): {
+  workload: Workload;
+  inferredFields: string[];
+} {
+  const text = description.toLowerCase();
+  const inferredFields: string[] = [];
+
+  const requests = extractNumber(text, [
+    /([\d,]+(?:\.\d+)?)\s*(?:million|m)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
+    /([\d,]+(?:\.\d+)?)\s*(?:thousand|k)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
+    /([\d,]+)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
+    /(?:requests|reqs|calls)\s*(?:per month|monthly)?\s*(?:of|:)?\s*([\d,]+)/i,
+  ]);
+
+  const inputTokens = extractNumber(text, [
+    /([\d,]+)\s*(?:average\s*)?input\s*tokens/i,
+    /input\s*tokens\s*(?:of|:|are|around|approximately)?\s*([\d,]+)/i,
+    /([\d,]+)\s*tokens\s*(?:of\s*)?input/i,
+  ]);
+
+  const outputTokens = extractNumber(text, [
+    /([\d,]+)\s*(?:average\s*)?output\s*tokens/i,
+    /output\s*tokens\s*(?:of|:|are|around|approximately)?\s*([\d,]+)/i,
+    /([\d,]+)\s*tokens\s*(?:of\s*)?output/i,
+  ]);
+
+  const model = detectModel(description);
+  let provider = detectProvider(description);
+
+  if (model) {
+    provider = modelCatalog[model].provider;
+  }
+
+  if (!model) inferredFields.push("model");
+  if (!provider) inferredFields.push("provider");
+  if (requests === null) inferredFields.push("requests");
+  if (inputTokens === null) inferredFields.push("inputTokens");
+  if (outputTokens === null) inferredFields.push("outputTokens");
+
+  const repeatedPrefixPercent = extractNumber(text, [
+    /([\d.]+)\s*%\s*(?:repeated\s*)?(?:prefix|prompt)/i,
+    /(?:repeated\s*prefix|prefix\s*reuse)\s*(?:of|:|is|around)?\s*([\d.]+)\s*%?/i,
+  ]);
+
+  const batchEligiblePercent = extractNumber(text, [
+    /([\d.]+)\s*%\s*(?:batch\s*eligible|eligible\s*for\s*batch)/i,
+    /(?:batch\s*eligible|batch\s*processing)\s*(?:of|:|is|around)?\s*([\d.]+)\s*%?/i,
+  ]);
+
+  if (repeatedPrefixPercent === null) {
+    inferredFields.push("repeatedPrefixPercent");
+  }
+
+  if (batchEligiblePercent === null) {
+    inferredFields.push("batchEligiblePercent");
+  }
+
+  if (!/frontier|highest quality|best quality|cheapest|lowest cost|budget friendly/.test(text)) {
+    inferredFields.push("qualityRequirement");
+  }
+
+  const workload: Workload = {
+    id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    provider: provider ?? "OpenAI",
+    model: model ?? "GPT-4o",
+    requests: requests ?? 10000,
+    inputTokens: inputTokens ?? 1000,
+    outputTokens: outputTokens ?? 500,
+    taskType: detectTaskType(description),
+    qualityRequirement: detectQuality(description),
+    repeatedPrefixPercent: repeatedPrefixPercent ?? 0,
+    batchEligiblePercent: batchEligiblePercent ?? 0,
+  };
+
+  if (!/classification|classify|categorize|extract|extraction|summari[sz]|summary|code generation|coding|write code|generate code|programming|\brag\b|question answering|knowledge base|document question|agentic|multi.step|multiple tools|autonomous agent/i.test(description)) {
+    inferredFields.push("taskType");
+  }
+
+  return {
+    workload,
+    inferredFields: [...new Set(inferredFields)],
+  };
+}
+
+// --------------------------------------------------
+// HEALTH CHECKS
+// --------------------------------------------------
 
 app.get("/", (_req, res) => {
   res.send("TokenWise Backend is Running!");
@@ -477,10 +694,33 @@ app.get("/api/health", (_req, res) => {
   res.json({
     success: true,
     message: "TokenWise API is working!",
+    aiMode: "Free local rule-based processing",
   });
 });
 
-// Model catalogue
+// Local processing status. No API usage or billing.
+
+app.get("/api/ai-usage", (_req, res) => {
+  res.json({
+    success: true,
+    mode: "local",
+    message: "TokenWise uses local rule-based processing. No external AI API is called.",
+    usage: {
+      spent: 0,
+      reserved: 0,
+      limit: 0,
+      remaining: 0,
+    },
+    rateLimit: {
+      requests: RATE_LIMIT_MAX_REQUESTS,
+      windowMinutes: RATE_LIMIT_WINDOW_MS / 60000,
+    },
+  });
+});
+
+// --------------------------------------------------
+// MODEL CATALOGUE
+// --------------------------------------------------
 
 app.get("/api/models", (_req, res) => {
   const models = Object.entries(modelCatalog).map(([name, details]) => ({
@@ -498,14 +738,16 @@ app.get("/api/models", (_req, res) => {
     taskTypes,
     qualityRequirements,
     pricingNotice:
-      "Prices are provisional illustrative demo values. Verify official provider pricing before relying on estimates.",
+      "Prices and model tiers are provisional illustrative demo values. Verify official provider pricing and model capabilities before relying on estimates.",
   });
 });
 
-// Original single-workload endpoint
+// --------------------------------------------------
+// SINGLE-WORKLOAD CALCULATION
+// --------------------------------------------------
 
 app.post("/api/calculate", (req, res) => {
-  const { model, inputTokens, outputTokens, monthlyRequests } = req.body;
+  const { model, inputTokens, outputTokens, monthlyRequests } = req.body ?? {};
 
   if (
     typeof model !== "string" ||
@@ -544,10 +786,14 @@ app.post("/api/calculate", (req, res) => {
   });
 });
 
-// Multiple-workload calculation and optimization endpoint
+// --------------------------------------------------
+// MULTI-WORKLOAD CALCULATION AND OPTIMIZATION
+// --------------------------------------------------
 
 app.post("/api/calculate-workloads", (req, res) => {
   const workloads = req.body?.workloads;
+  const options: OptimizationOptions =
+    req.body?.optimizationOptions ?? {};
 
   if (
     !Array.isArray(workloads) ||
@@ -557,6 +803,18 @@ app.post("/api/calculate-workloads", (req, res) => {
     return res.status(400).json({
       success: false,
       message: "Provide between 1 and 20 workload entries.",
+    });
+  }
+
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    (options.simulateCommittedCapacity !== undefined &&
+      typeof options.simulateCommittedCapacity !== "boolean")
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid optimization options.",
     });
   }
 
@@ -572,7 +830,10 @@ app.post("/api/calculate-workloads", (req, res) => {
   }
 
   const lineResults = workloads.map(calculateWorkload);
-  const optimizationResults = workloads.map(optimizeWorkload);
+
+  const optimizationResults = workloads.map((workload) =>
+    optimizeWorkload(workload, options)
+  );
 
   const totalInputCost = lineResults.reduce(
     (sum, item) => sum + item.inputCost,
@@ -614,10 +875,11 @@ app.post("/api/calculate-workloads", (req, res) => {
     ),
   };
 
+  const committedCapacityEnabled =
+    options.simulateCommittedCapacity === true;
+
   return res.json({
     success: true,
-
-    // Existing fields retained for frontend compatibility.
     lineResults,
     summary: {
       workloadCount: lineResults.length,
@@ -626,8 +888,6 @@ app.post("/api/calculate-workloads", (req, res) => {
       monthlyCost: round(monthlyCost),
       yearlyCost: round(monthlyCost * 12),
       currency: "USD",
-
-      // New optimization fields.
       optimizedMonthlyCost: round(optimizedMonthlyCost),
       optimizedYearlyCost: round(optimizedMonthlyCost * 12),
       monthlySavings: round(totalMonthlySavings),
@@ -638,38 +898,106 @@ app.post("/api/calculate-workloads", (req, res) => {
           : 0,
       savingsBreakdown,
     },
-
     optimizationResults,
-
     optimizationAssumptions: {
-      cacheDiscount: "90% discount on repeated input-prefix tokens",
-      batchDiscount: "50% discount on batch-eligible remaining spend",
-      routingShare: "20% of traffic routed to a cheaper same-tier alternative",
-      committedCapacity: "20% discount on remaining spend",
+      cacheDiscount:
+        "Not applied. Provider-specific prompt caching prices and eligibility are not configured.",
+      batchDiscount:
+        "Not applied. Provider-specific batch prices and eligibility are not configured.",
+      routingShare:
+        "Illustrative 20% traffic-routing scenario using a cheaper same-tier price alternative. Quality equivalence is not verified.",
+      committedCapacity: committedCapacityEnabled
+        ? "Optional simulation enabled: illustrative 20% discount on remaining spend. Not a provider quote."
+        : "Disabled by default. Can be enabled with optimizationOptions.simulateCommittedCapacity = true.",
       order: [
         "Model downgrade",
-        "Prompt caching",
-        "Batch processing",
-        "Traffic routing",
-        "Committed capacity",
+        "Prompt caching (not priced)",
+        "Batch processing (not priced)",
+        "Traffic routing scenario",
+        "Optional committed capacity simulation",
       ],
       note:
-        "These are illustrative optimization assumptions, not verified provider-specific discounts. Actual eligibility and prices vary by provider, model, and contract.",
+        "Model tiers and routing are heuristic demonstrations, not measured quality benchmarks. Prices are provisional illustrative values. Caching and batch savings are excluded until verified provider-specific pricing is configured.",
     },
-
     notice:
-      "Baseline and optimized costs use provisional illustrative model prices. Verify official provider prices and quality tiers before relying on estimates.",
+      "Baseline and optimized estimates use provisional illustrative model prices. Model recommendations and routing alternatives require quality testing before production use.",
   });
 });
 
-// AI analysis endpoint
+// --------------------------------------------------
+// FREE NATURAL-LANGUAGE WORKLOAD INTAKE
+// --------------------------------------------------
 
-app.post("/api/ai-analysis", async (req, res) => {
+app.post("/api/parse-workloads", (req, res) => {
   try {
-    if (!process.env.OPENAI_API_KEY) {
-      return res.status(503).json({
+    if (!checkRateLimit(getClientIP(req))) {
+      return res.status(429).json({
         success: false,
-        message: "OpenAI API key is missing. Check server/.env.",
+        message:
+          "Request limit reached. Please wait 15 minutes before trying again.",
+      });
+    }
+
+    const description = req.body?.description;
+
+    if (
+      typeof description !== "string" ||
+      description.trim().length < 10 ||
+      description.length > 4000
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Describe your AI usage in at least 10 characters and no more than 4,000 characters.",
+      });
+    }
+
+    const parsed = parseWorkloadDescription(description.trim());
+    const validationError = validateWorkload(parsed.workload);
+
+    if (validationError) {
+      return res.status(422).json({
+        success: false,
+        message: "The extracted workload needs correction.",
+        validationError,
+      });
+    }
+
+    return res.json({
+      success: true,
+      workloads: [parsed.workload],
+      inferredFields: [
+        {
+          workloadId: parsed.workload.id,
+          fields: parsed.inferredFields,
+          needsReview: parsed.inferredFields.length > 0,
+        },
+      ],
+      message:
+        "Description processed locally. Review inferred fields and confirm the values before calculating costs.",
+      processingMode: "Local rule-based parser",
+    });
+  } catch (error) {
+    console.error("Local workload parsing error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to process the description. You can enter workloads manually.",
+    });
+  }
+});
+
+// --------------------------------------------------
+// LOCAL COST ANALYSIS - NO EXTERNAL AI API
+// --------------------------------------------------
+
+app.post("/api/ai-analysis", (req, res) => {
+  try {
+    if (!checkRateLimit(getClientIP(req))) {
+      return res.status(429).json({
+        success: false,
+        message:
+          "Request limit reached. Please wait 15 minutes before trying again.",
       });
     }
 
@@ -684,12 +1012,15 @@ app.post("/api/ai-analysis", async (req, res) => {
       yearlyCost,
       recommendedModel,
       monthlySavings,
-    } = req.body;
+    } = req.body ?? {};
 
     if (
       typeof model !== "string" ||
+      model.length > 100 ||
       typeof provider !== "string" ||
+      provider.length > 100 ||
       typeof workType !== "string" ||
+      workType.length > 100 ||
       !isValidNumber(inputTokens) ||
       !isValidNumber(outputTokens) ||
       !isValidNumber(monthlyRequests) ||
@@ -699,74 +1030,99 @@ app.post("/api/ai-analysis", async (req, res) => {
       outputTokens < 0 ||
       monthlyRequests <= 0 ||
       monthlyCost < 0 ||
-      yearlyCost < 0
+      yearlyCost < 0 ||
+      (monthlySavings !== undefined && !isValidNumber(monthlySavings))
     ) {
       return res.status(400).json({
         success: false,
-        message: "Please provide valid usage details for AI analysis.",
+        message: "Please provide valid usage details for cost analysis.",
       });
     }
 
-    const openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
-    });
+    const savings = isValidNumber(monthlySavings)
+      ? monthlySavings
+      : 0;
 
-    const aiResponse = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are TokenWise, an AI API cost optimization assistant. Give concise, practical suggestions. Do not invent prices or claim estimates are actual bills. Mention that model quality should be checked before switching.",
-        },
-        {
-          role: "user",
-          content: `
-Analyze this estimated AI usage:
+    const suggestions: string[] = [];
 
-Provider: ${provider}
-Model: ${model}
-Task: ${workType}
-Average input tokens: ${inputTokens}
-Average output tokens: ${outputTokens}
-Monthly requests: ${monthlyRequests}
-Estimated monthly cost: $${monthlyCost}
-Estimated yearly cost: $${yearlyCost}
-Suggested alternative: ${recommendedModel || "None"}
-Potential monthly savings: $${Number.isFinite(monthlySavings) ? monthlySavings : 0}
-
-Give a spending overview and practical optimization suggestions.
-          `,
-        },
-      ],
-      temperature: 0.4,
-      max_tokens: 500,
-    });
-
-    const analysis = aiResponse.choices[0]?.message?.content;
-
-    if (!analysis) {
-      throw new Error("OpenAI returned an empty analysis.");
+    if (monthlyCost === 0) {
+      suggestions.push(
+        "Your estimated monthly cost is zero for these inputs. Check that the selected model and token values are correct."
+      );
+    } else {
+      suggestions.push(
+        `Your estimated spending is $${round(monthlyCost, 2)} per month and $${round(yearlyCost, 2)} per year using ${provider} ${model}.`
+      );
     }
+
+    if (recommendedModel && recommendedModel !== model) {
+      suggestions.push(
+        `The cost optimizer identified ${recommendedModel} as a possible lower-cost alternative. Test its output quality against your current model before switching.`
+      );
+    }
+
+    if (savings > 0) {
+      suggestions.push(
+        `The estimated optimization opportunity is $${round(savings, 2)} per month. This is a pricing-based estimate, not a guaranteed saving.`
+      );
+    }
+
+    if (inputTokens > outputTokens * 3) {
+      suggestions.push(
+        "Your workload is input-token heavy. Review long prompts, repeated context, and unnecessary instructions to reduce input-token usage."
+      );
+    } else if (outputTokens > inputTokens * 2) {
+      suggestions.push(
+        "Your workload is output-token heavy. Review response length limits and avoid generating unnecessary detail."
+      );
+    }
+
+    if (monthlyRequests >= 100000) {
+      suggestions.push(
+        "Your request volume is relatively high. Consider testing prompt reuse, batching where supported, and routing policies after checking provider-specific terms."
+      );
+    }
+
+    if (workType.toLowerCase().includes("chat")) {
+      suggestions.push(
+        "For chatbot workloads, test a smaller model on routine questions while reserving more capable models for complex requests."
+      );
+    }
+
+    suggestions.push(
+      "All prices and model recommendations are illustrative. Verify current provider pricing and benchmark model quality before making production decisions."
+    );
 
     return res.json({
       success: true,
-      analysis,
-      model: "gpt-4o-mini",
+      analysis: suggestions.map((item) => `• ${item}`).join("\n\n"),
+      mode: "Local deterministic analysis",
+      details: {
+        provider,
+        model,
+        workType,
+        monthlyRequests,
+        inputTokens,
+        outputTokens,
+        monthlyCost: round(monthlyCost, 4),
+        yearlyCost: round(yearlyCost, 4),
+      },
     });
   } catch (error) {
-    console.error("AI Analysis Error:", error);
+    console.error("Local cost analysis error:", error);
 
     return res.status(500).json({
       success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to generate AI analysis.",
+      message: "Unable to generate cost analysis right now.",
     });
   }
 });
 
+// --------------------------------------------------
+// START SERVER
+// --------------------------------------------------
+
 app.listen(PORT, () => {
   console.log(`TokenWise server running on port ${PORT}`);
+  console.log("Processing mode: Free local rule-based processing");
 });

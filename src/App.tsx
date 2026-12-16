@@ -1,6 +1,5 @@
 
 import { useEffect, useMemo, useState } from 'react';
-import jsPDF from 'jspdf';
 import './App.css';
 
 type Model = {
@@ -24,6 +23,27 @@ type Workload = {
   batchEligiblePercent: string;
 };
 
+type ParsedWorkload = {
+  id?: number | string;
+  provider?: string;
+  model?: string;
+  requests?: number | string;
+  inputTokens?: number | string;
+  outputTokens?: number | string;
+  taskType?: string;
+  qualityRequirement?: string;
+  repeatedPrefixPercent?: number | string;
+  batchEligiblePercent?: number | string;
+  inferredFields?: string[];
+  needsReview?: boolean;
+};
+
+type InferredMetadata = {
+  workloadId: number | string;
+  fields?: string[];
+  needsReview?: boolean;
+};
+
 type LineResult = {
   id?: number | string;
   provider?: string;
@@ -40,9 +60,11 @@ type LineResult = {
 type OptimizationLineResult = {
   id?: number | string;
   provider: string;
+  recommendedProvider?: string;
   originalModel: string;
   recommendedModel: string;
   routingModel: string | null;
+  routingProvider?: string | null;
   tier: string;
   taskType: string;
   qualityRequirement: string;
@@ -117,6 +139,8 @@ type HistoryItem = {
   annualSavings?: number;
 };
 
+const API_URL = 'http://127.0.0.1:5000';
+
 const HISTORY_KEY = 'tokenwise_calculation_history';
 const WORKLOAD_KEY = 'tokenwise_workloads';
 const THEME_KEY = 'tokenwise_theme';
@@ -135,6 +159,18 @@ const QUALITY_OPTIONS = [
   'Good enough is fine',
   'Cheapest that works',
 ];
+
+const INFERRED_FIELD_KEYS: Record<string, string[]> = {
+  provider: ['provider'],
+  model: ['model'],
+  requests: ['requests', 'monthlyRequests'],
+  inputTokens: ['inputTokens'],
+  outputTokens: ['outputTokens'],
+  taskType: ['taskType', 'workType'],
+  qualityRequirement: ['qualityRequirement'],
+  repeatedPrefixPercent: ['repeatedPrefixPercent'],
+  batchEligiblePercent: ['batchEligiblePercent'],
+};
 
 const defaultWorkload = (id: number): Workload => ({
   id,
@@ -167,7 +203,7 @@ function App() {
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
     } catch {
-      // Use default workload.
+      // Use the default workload.
     }
     return [defaultWorkload(1)];
   });
@@ -181,12 +217,22 @@ function App() {
     }
   });
 
+  const [simulateCommittedCapacity, setSimulateCommittedCapacity] =
+    useState(false);
+
   const [result, setResult] = useState<CalculationResponse | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [isCalculating, setIsCalculating] = useState(false);
   const [aiAnalysis, setAiAnalysis] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+
+  // Natural-language workload parser state.
+  const [aiDescription, setAiDescription] = useState('');
+  const [parsedWorkloads, setParsedWorkloads] = useState<ParsedWorkload[]>([]);
+  const [isParsing, setIsParsing] = useState(false);
+  const [parseError, setParseError] = useState('');
+  const [parseMessage, setParseMessage] = useState('');
 
   useEffect(() => {
     localStorage.setItem(THEME_KEY, theme);
@@ -199,7 +245,7 @@ function App() {
   useEffect(() => {
     const loadModels = async () => {
       try {
-        const response = await fetch('http://127.0.0.1:5000/api/models');
+        const response = await fetch(`${API_URL}/api/models`);
         const data = await response.json();
 
         if (!response.ok || !data.success || !Array.isArray(data.models)) {
@@ -288,6 +334,200 @@ function App() {
     setAiAnalysis('');
   };
 
+  // Parse a natural-language description using the local backend parser.
+  const parseAIWorkloads = async () => {
+    setParseError('');
+    setParseMessage('');
+    setParsedWorkloads([]);
+
+    if (!aiDescription.trim()) {
+      setParseError('Describe your AI usage before generating workloads.');
+      return;
+    }
+
+    if (aiDescription.trim().length < 10) {
+      setParseError('Please provide a little more detail about your AI usage.');
+      return;
+    }
+
+    setIsParsing(true);
+
+    try {
+      const response = await fetch(`${API_URL}/api/parse-workloads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: aiDescription.trim() }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || 'Unable to parse your description.');
+      }
+
+      const extracted: ParsedWorkload[] = Array.isArray(data.workloads)
+        ? data.workloads
+        : Array.isArray(data.parsedWorkloads)
+          ? data.parsedWorkloads
+          : [];
+
+      if (extracted.length === 0) {
+        throw new Error(
+          'The parser did not identify any workload lines. Try adding more detail.'
+        );
+      }
+
+      if (extracted.length > 20) {
+        throw new Error(
+          'The parser returned more than 20 workload lines. Please simplify your description.'
+        );
+      }
+
+      // The backend returns inference metadata separately from workloads.
+      // Attach it to the matching workload using its ID.
+      const inferenceMetadata: InferredMetadata[] = Array.isArray(
+        data.inferredFields
+      )
+        ? data.inferredFields
+        : [];
+
+      const enrichedWorkloads = extracted.map((workload) => {
+        const metadata = inferenceMetadata.find(
+          (entry) =>
+            String(entry.workloadId) === String(workload.id)
+        );
+
+        return {
+          ...workload,
+          inferredFields:
+            metadata?.fields ?? workload.inferredFields ?? [],
+          needsReview: metadata?.needsReview ?? false,
+        };
+      });
+
+      setParsedWorkloads(enrichedWorkloads);
+
+      setParseMessage(
+        data.message ||
+          `${enrichedWorkloads.length} workload line(s) detected. Review inferred values before importing.`
+      );
+    } catch (err) {
+      setParseError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to connect to the local workload parser.'
+      );
+    } finally {
+      setIsParsing(false);
+    }
+  };
+
+  // Check whether a particular field was inferred by the parser.
+  const isFieldInferred = (
+    item: ParsedWorkload,
+    fieldKey: string
+  ) => {
+    const acceptedKeys = INFERRED_FIELD_KEYS[fieldKey] || [fieldKey];
+
+    return (
+      item.inferredFields?.some((field) =>
+        acceptedKeys.includes(field)
+      ) ?? false
+    );
+  };
+
+  // Import reviewed parser results without removing existing manual workloads.
+  const importParsedWorkloads = () => {
+    if (parsedWorkloads.length === 0) return;
+
+    if (workloads.length + parsedWorkloads.length > 20) {
+      setParseError(
+        `You currently have ${workloads.length} workload(s). Remove some lines before importing ${parsedWorkloads.length} more. The maximum is 20.`
+      );
+      return;
+    }
+
+    if (models.length === 0) {
+      setParseError('The model catalogue is not available yet.');
+      return;
+    }
+
+    const startingId = Math.max(0, ...workloads.map((item) => item.id));
+
+    const imported: Workload[] = parsedWorkloads.map((item, index) => {
+      const requestedProvider = String(item.provider || '');
+      const providerExists = models.some(
+        (model) => model.provider === requestedProvider
+      );
+
+      const provider = providerExists
+        ? requestedProvider
+        : models[0].provider;
+
+      const providerModels = models.filter(
+        (model) => model.provider === provider
+      );
+
+      const requestedModel = String(item.model || '');
+      const matchingModel = providerModels.find(
+        (model) => model.name === requestedModel
+      );
+
+      const model = matchingModel
+        ? matchingModel.name
+        : providerModels[0]?.name || models[0].name;
+
+      const validTask = TASK_TYPES.includes(String(item.taskType))
+        ? String(item.taskType)
+        : 'Chat';
+
+      const validQuality = QUALITY_OPTIONS.includes(
+        String(item.qualityRequirement)
+      )
+        ? String(item.qualityRequirement)
+        : 'Good enough is fine';
+
+      const numericString = (
+        value: number | string | undefined,
+        fallback: string
+      ) => {
+        if (value === undefined || value === null || value === '') {
+          return fallback;
+        }
+        return String(value);
+      };
+
+      return {
+        id: startingId + index + 1,
+        provider,
+        model,
+        requests: numericString(item.requests, '10000'),
+        inputTokens: numericString(item.inputTokens, '1000'),
+        outputTokens: numericString(item.outputTokens, '500'),
+        taskType: validTask,
+        qualityRequirement: validQuality,
+        repeatedPrefixPercent: numericString(
+          item.repeatedPrefixPercent,
+          '0'
+        ),
+        batchEligiblePercent: numericString(
+          item.batchEligiblePercent,
+          '0'
+        ),
+      };
+    });
+
+    setWorkloads((current) => [...current, ...imported]);
+    setParsedWorkloads([]);
+    setParseError('');
+    setParseMessage(
+      `${imported.length} workload(s) imported. Review the values in the calculator before calculating.`
+    );
+    setResult(null);
+    setError('');
+    setAiAnalysis('');
+  };
+
   const addWorkload = () => {
     if (workloads.length >= 20) {
       setError('You can add a maximum of 20 workload lines.');
@@ -295,6 +535,7 @@ function App() {
     }
 
     const nextId = Math.max(0, ...workloads.map((item) => item.id)) + 1;
+
     setWorkloads((current) => [...current, defaultWorkload(nextId)]);
     setError('');
     setResult(null);
@@ -473,7 +714,7 @@ function App() {
     try {
       const payload = {
         workloads: workloads.map((item) => ({
-          id: item.id,
+          id: String(item.id),
           provider: item.provider,
           model: item.model,
           requests: Number(item.requests),
@@ -484,10 +725,13 @@ function App() {
           repeatedPrefixPercent: Number(item.repeatedPrefixPercent),
           batchEligiblePercent: Number(item.batchEligiblePercent),
         })),
+        optimizationOptions: {
+          simulateCommittedCapacity,
+        },
       };
 
       const response = await fetch(
-        'http://127.0.0.1:5000/api/calculate-workloads',
+        `${API_URL}/api/calculate-workloads`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -578,182 +822,189 @@ function App() {
 
       if (line.routingModel) {
         lines.push(
-          `Workload ${index + 1}: ${line.routingModel} is an illustrative same-tier routing alternative. Validate model quality and availability before using it.`
+          `Workload ${index + 1}: ${line.routingModel} is an illustrative routing alternative. Validate model quality and availability before using it.`
         );
       }
     });
 
     lines.push(
-      'These are deterministic estimates using provisional model prices and illustrative discount assumptions. They are not guaranteed savings or benchmark-backed quality recommendations.'
+      'These are deterministic estimates using provisional model prices and illustrative assumptions. They are not guaranteed savings or benchmark-backed quality recommendations.'
     );
 
     setAiAnalysis(lines.map((line, index) => `${index + 1}. ${line}`).join('\n\n'));
     setIsAnalyzing(false);
   };
 
-  const generatePDF = () => {
+  const generatePDF = async () => {
     if (!result) {
       alert('Calculate your costs first.');
       return;
     }
 
-    const doc = new jsPDF();
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const pageHeight = doc.internal.pageSize.getHeight();
-    let y = 22;
+    try {
+      const { default: jsPDF } = await import('jspdf');
 
-    const ensureSpace = (height = 10) => {
-      if (y + height > pageHeight - 20) {
-        doc.addPage();
-        y = 22;
-      }
-    };
+      const doc = new jsPDF();
+      const pageWidth = doc.internal.pageSize.getWidth();
+      const pageHeight = doc.internal.pageSize.getHeight();
+      let y = 22;
 
-    const heading = (value: string) => {
-      ensureSpace(15);
-      doc.setFontSize(14);
+      const ensureSpace = (height = 10) => {
+        if (y + height > pageHeight - 20) {
+          doc.addPage();
+          y = 22;
+        }
+      };
+
+      const heading = (value: string) => {
+        ensureSpace(15);
+        doc.setFontSize(14);
+        doc.setTextColor(20, 150, 125);
+        doc.text(value, 20, y);
+        y += 9;
+      };
+
+      const row = (label: string, value: string) => {
+        ensureSpace(9);
+        doc.setFontSize(10);
+        doc.setTextColor(40, 40, 40);
+        doc.text(label, 20, y);
+        doc.text(value, pageWidth - 20, y, { align: 'right' });
+        y += 7;
+      };
+
+      doc.setFontSize(23);
       doc.setTextColor(20, 150, 125);
-      doc.text(value, 20, y);
-      y += 9;
-    };
+      doc.text('TokenWise', 20, y);
+      y += 10;
 
-    const row = (label: string, value: string) => {
-      ensureSpace(9);
-      doc.setFontSize(10);
-      doc.setTextColor(40, 40, 40);
-      doc.text(label, 20, y);
-      doc.text(value, pageWidth - 20, y, { align: 'right' });
-      y += 7;
-    };
+      doc.setFontSize(15);
+      doc.setTextColor(35, 35, 35);
+      doc.text('LLM Cost Analysis Report', 20, y);
+      y += 8;
 
-    doc.setFontSize(23);
-    doc.setTextColor(20, 150, 125);
-    doc.text('TokenWise', 20, y);
-    y += 10;
+      doc.setFontSize(9);
+      doc.setTextColor(110, 110, 110);
+      doc.text(`Generated: ${new Date().toLocaleString()}`, 20, y);
+      y += 14;
 
-    doc.setFontSize(15);
-    doc.setTextColor(35, 35, 35);
-    doc.text('LLM Cost Analysis Report', 20, y);
-    y += 8;
+      heading('Baseline Cost Summary');
+      row('Number of workloads', String(result.summary.workloadCount));
+      row('Input cost', formatCurrency(result.summary.inputCost));
+      row('Output cost', formatCurrency(result.summary.outputCost));
+      row('Baseline monthly cost', formatCurrency(result.summary.monthlyCost));
+      row('Baseline yearly cost', formatCurrency(result.summary.yearlyCost));
 
-    doc.setFontSize(9);
-    doc.setTextColor(110, 110, 110);
-    doc.text(`Generated: ${new Date().toLocaleString()}`, 20, y);
-    y += 14;
-
-    heading('Baseline Cost Summary');
-    row('Number of workloads', String(result.summary.workloadCount));
-    row('Input cost', formatCurrency(result.summary.inputCost));
-    row('Output cost', formatCurrency(result.summary.outputCost));
-    row('Baseline monthly cost', formatCurrency(result.summary.monthlyCost));
-    row('Baseline yearly cost', formatCurrency(result.summary.yearlyCost));
-
-    heading('Optimization Summary');
-    row(
-      'Optimized monthly cost',
-      formatCurrency(result.summary.optimizedMonthlyCost)
-    );
-    row(
-      'Optimized yearly cost',
-      formatCurrency(result.summary.optimizedYearlyCost)
-    );
-    row(
-      'Estimated monthly savings',
-      formatCurrency(result.summary.monthlySavings)
-    );
-    row(
-      'Estimated annual savings',
-      formatCurrency(result.summary.annualSavings)
-    );
-    row(
-      'Estimated savings percentage',
-      `${Number(result.summary.savingsPercentage || 0).toFixed(2)}%`
-    );
-
-    if (result.summary.savingsBreakdown) {
-      heading('Savings Breakdown');
+      heading('Optimization Summary');
       row(
-        'Model downgrade',
-        formatCurrency(result.summary.savingsBreakdown.modelDowngrade)
+        'Optimized monthly cost',
+        formatCurrency(result.summary.optimizedMonthlyCost)
       );
       row(
-        'Prompt caching',
-        formatCurrency(result.summary.savingsBreakdown.promptCaching)
+        'Optimized yearly cost',
+        formatCurrency(result.summary.optimizedYearlyCost)
       );
       row(
-        'Batch processing',
-        formatCurrency(result.summary.savingsBreakdown.batchProcessing)
+        'Estimated monthly savings',
+        formatCurrency(result.summary.monthlySavings)
       );
       row(
-        'Traffic routing',
-        formatCurrency(result.summary.savingsBreakdown.trafficRouting)
+        'Estimated annual savings',
+        formatCurrency(result.summary.annualSavings)
       );
       row(
-        'Committed capacity',
-        formatCurrency(result.summary.savingsBreakdown.committedCapacity)
+        'Estimated savings percentage',
+        `${Number(result.summary.savingsPercentage || 0).toFixed(2)}%`
       );
-    }
 
-    heading('Workload Breakdown');
-
-    result.lineResults.forEach((line, index) => {
-      const workload = workloads[index];
-      const optimized = result.optimizationResults?.[index];
-
-      if (!workload) return;
-
-      ensureSpace(45);
-      doc.setFontSize(11);
-      doc.setTextColor(20, 150, 125);
-      doc.text(`Workload ${index + 1}: ${workload.model}`, 20, y);
-      y += 7;
-
-      row('Provider', workload.provider);
-      row('Task type', workload.taskType);
-      row('Quality requirement', workload.qualityRequirement);
-      row('Monthly requests', workload.requests);
-      row('Input tokens per request', workload.inputTokens);
-      row('Output tokens per request', workload.outputTokens);
-      row('Baseline monthly cost', formatCurrency(line.monthlyCost));
-
-      if (optimized) {
-        row('Recommended model', optimized.recommendedModel);
+      if (result.summary.savingsBreakdown) {
+        heading('Savings Breakdown');
         row(
-          'Optimized monthly cost',
-          formatCurrency(optimized.optimizedMonthlyCost)
+          'Model downgrade',
+          formatCurrency(result.summary.savingsBreakdown.modelDowngrade)
         );
         row(
-          'Estimated monthly savings',
-          formatCurrency(optimized.monthlySavings)
+          'Prompt caching',
+          formatCurrency(result.summary.savingsBreakdown.promptCaching)
+        );
+        row(
+          'Batch processing',
+          formatCurrency(result.summary.savingsBreakdown.batchProcessing)
+        );
+        row(
+          'Traffic routing',
+          formatCurrency(result.summary.savingsBreakdown.trafficRouting)
+        );
+        row(
+          'Committed capacity',
+          formatCurrency(result.summary.savingsBreakdown.committedCapacity)
         );
       }
-    });
 
-    if (aiAnalysis) {
-      heading('Cost Insights');
-      const textLines = doc.splitTextToSize(aiAnalysis, pageWidth - 40);
+      heading('Workload Breakdown');
 
-      textLines.forEach((line: string) => {
-        ensureSpace(7);
-        doc.setFontSize(9);
-        doc.setTextColor(45, 45, 45);
-        doc.text(line, 20, y);
-        y += 5;
+      result.lineResults.forEach((line, index) => {
+        const workload = workloads[index];
+        const optimized = result.optimizationResults?.[index];
+
+        if (!workload) return;
+
+        ensureSpace(45);
+        doc.setFontSize(11);
+        doc.setTextColor(20, 150, 125);
+        doc.text(`Workload ${index + 1}: ${workload.model}`, 20, y);
+        y += 7;
+
+        row('Provider', workload.provider);
+        row('Task type', workload.taskType);
+        row('Quality requirement', workload.qualityRequirement);
+        row('Monthly requests', workload.requests);
+        row('Input tokens per request', workload.inputTokens);
+        row('Output tokens per request', workload.outputTokens);
+        row('Baseline monthly cost', formatCurrency(line.monthlyCost));
+
+        if (optimized) {
+          row('Recommended model', optimized.recommendedModel);
+          row(
+            'Optimized monthly cost',
+            formatCurrency(optimized.optimizedMonthlyCost)
+          );
+          row(
+            'Estimated monthly savings',
+            formatCurrency(optimized.monthlySavings)
+          );
+        }
       });
+
+      if (aiAnalysis) {
+        heading('Cost Insights');
+        const textLines = doc.splitTextToSize(aiAnalysis, pageWidth - 40);
+
+        textLines.forEach((line: string) => {
+          ensureSpace(7);
+          doc.setFontSize(9);
+          doc.setTextColor(45, 45, 45);
+          doc.text(line, 20, y);
+          y += 5;
+        });
+      }
+
+      ensureSpace(25);
+      y += 5;
+      doc.setFontSize(8);
+      doc.setTextColor(110, 110, 110);
+
+      const disclaimer =
+        'Disclaimer: Pricing and optimization discounts are provisional illustrative estimates, not verified provider quotes. Caching, batch, routing and committed-capacity eligibility and actual discounts vary by provider, model and contract. Validate model quality before switching.';
+
+      const disclaimerLines = doc.splitTextToSize(disclaimer, pageWidth - 40);
+      doc.text(disclaimerLines, 20, y);
+
+      doc.save('TokenWise_Cost_Analysis_Report.pdf');
+    } catch (err) {
+      console.error('PDF generation failed:', err);
+      alert('Unable to generate the PDF report. Please try again.');
     }
-
-    ensureSpace(25);
-    y += 5;
-    doc.setFontSize(8);
-    doc.setTextColor(110, 110, 110);
-
-    const disclaimer =
-      'Disclaimer: Pricing and optimization discounts are provisional illustrative estimates, not verified provider quotes. Caching, batch, routing and committed-capacity eligibility and actual discounts vary by provider, model and contract. Validate model quality before switching.';
-
-    const disclaimerLines = doc.splitTextToSize(disclaimer, pageWidth - 40);
-    doc.text(disclaimerLines, 20, y);
-
-    doc.save('TokenWise_Cost_Analysis_Report.pdf');
   };
 
   const scrollToAnalysis = () => {
@@ -831,6 +1082,14 @@ function App() {
 
           <div className="features-grid">
             <div className="feature-card">
+              <h3>Natural Language Workload Parser</h3>
+              <p>
+                Describe your AI usage in plain English and review structured
+                workload estimates before importing them.
+              </p>
+            </div>
+
+            <div className="feature-card">
               <h3>Multiple Workloads</h3>
               <p>
                 Estimate costs for up to 20 different AI workloads in one
@@ -851,14 +1110,6 @@ function App() {
               <p>
                 Record whether a workload needs frontier quality or can use
                 a lower-cost alternative.
-              </p>
-            </div>
-
-            <div className="feature-card">
-              <h3>Usage Analysis</h3>
-              <p>
-                Include request volume, token usage, repeated prefixes, and
-                batch-eligible traffic.
               </p>
             </div>
 
@@ -908,6 +1159,7 @@ function App() {
                     <p>{item.date}</p>
                     <p>Baseline monthly: {formatCurrency(item.monthlyCost)}</p>
                     <p>Baseline yearly: {formatCurrency(item.yearlyCost)}</p>
+
                     {item.optimizedMonthlyCost !== undefined && (
                       <>
                         <p>
@@ -946,8 +1198,9 @@ function App() {
 
             <h2>LLM Workload Cost Calculator</h2>
             <p>
-              Add your AI workloads and enter their monthly usage details.
-              Your workload inputs are saved automatically in this browser.
+              Describe your AI usage or enter workload details manually.
+              Your manual workload inputs are saved automatically in this
+              browser.
             </p>
 
             {modelsLoading && <p>Loading model catalogue...</p>}
@@ -960,6 +1213,213 @@ function App() {
 
             {!modelsLoading && models.length > 0 && (
               <>
+                {/* NATURAL LANGUAGE WORKLOAD PARSER */}
+                <div className="analytics-box">
+                  <h3 className="analytics-heading">
+                    Natural Language Workload Parser
+                  </h3>
+
+                  <p>
+                    Describe your application and its expected AI usage.
+                    The local parser will identify workload details and
+                    convert them into structured workload lines. Review
+                    inferred values before importing them.
+                  </p>
+
+                  <div className="form-group">
+                    <label htmlFor="ai-workload-description">
+                      Describe your AI usage
+                    </label>
+
+                    <textarea
+                      id="ai-workload-description"
+                      value={aiDescription}
+                      onChange={(e) => {
+                        setAiDescription(e.target.value);
+                        setParseError('');
+                      }}
+                      rows={5}
+                      maxLength={4000}
+                      placeholder="Example: I am building a customer support chatbot. It will handle around 20,000 requests per month. Each request uses approximately 1,500 input tokens and 400 output tokens. I also use a separate summarisation workflow for 5,000 documents each month..."
+                      style={{
+                        width: '100%',
+                        minHeight: '130px',
+                        padding: '14px',
+                        borderRadius: '9px',
+                        border: '1px solid #34445a',
+                        background: 'var(--dark-bg)',
+                        color: 'inherit',
+                        resize: 'vertical',
+                      }}
+                    />
+
+                    <small style={{ color: '#aab6c8' }}>
+                      {aiDescription.length}/4000 characters
+                    </small>
+                  </div>
+
+                  <button
+                    className="primary-button"
+                    onClick={parseAIWorkloads}
+                    disabled={isParsing || !aiDescription.trim()}
+                  >
+                    {isParsing ? 'Processing description...' : 'Generate Workloads'}
+                  </button>
+
+                  {parseError && (
+                    <p className="error-message" role="alert">
+                      {parseError}
+                    </p>
+                  )}
+
+                  {parseMessage && (
+                    <p
+                      style={{
+                        marginTop: '15px',
+                        color: '#39dcb5',
+                        lineHeight: 1.7,
+                      }}
+                      role="status"
+                    >
+                      {parseMessage}
+                    </p>
+                  )}
+
+                  {parsedWorkloads.length > 0 && (
+                    <div style={{ marginTop: '22px' }}>
+                      <h3 style={{ color: '#39dcb5', marginBottom: '15px' }}>
+                        Review Detected Workloads
+                      </h3>
+
+                      <p style={{ marginBottom: '15px' }}>
+                        Values marked as inferred were filled in by the local
+                        parser because they were not explicitly provided.
+                        Check these values before importing.
+                      </p>
+
+                      {parsedWorkloads.map((item, index) => (
+                        <div
+                          key={item.id ?? index}
+                          style={{
+                            border: '1px solid #34445a',
+                            borderRadius: '12px',
+                            padding: '17px',
+                            marginBottom: '15px',
+                          }}
+                        >
+                          <h4
+                            style={{
+                              color: '#39dcb5',
+                              marginBottom: '12px',
+                            }}
+                          >
+                            Workload {index + 1}
+                          </h4>
+
+                          {item.needsReview && (
+                            <p
+                              style={{
+                                color: '#e7b85c',
+                                fontSize: '13px',
+                                marginBottom: '12px',
+                              }}
+                            >
+                              Review required: Some values were inferred or
+                              defaulted. Confirm them before importing.
+                            </p>
+                          )}
+
+                          {(
+                            [
+                              ['Provider', item.provider, 'provider'],
+                              ['Model', item.model, 'model'],
+                              ['Monthly requests', item.requests, 'requests'],
+                              ['Input tokens per request', item.inputTokens, 'inputTokens'],
+                              ['Output tokens per request', item.outputTokens, 'outputTokens'],
+                              ['Task type', item.taskType, 'taskType'],
+                              ['Quality requirement', item.qualityRequirement, 'qualityRequirement'],
+                              ['Repeated prefix %', item.repeatedPrefixPercent, 'repeatedPrefixPercent'],
+                              ['Batch eligible %', item.batchEligiblePercent, 'batchEligiblePercent'],
+                            ] as [string, unknown, string][]
+                          ).map(([label, value, fieldKey]) => {
+                            const inferred = isFieldInferred(item, fieldKey);
+
+                            return (
+                              <div
+                                key={label}
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  gap: '12px',
+                                  flexWrap: 'wrap',
+                                  padding: '7px 0',
+                                  borderBottom: '1px solid #34445a',
+                                }}
+                              >
+                                <span>{label}</span>
+                                <strong style={{ textAlign: 'right' }}>
+                                  {value === undefined || value === null || value === ''
+                                    ? 'Not provided'
+                                    : String(value)}
+                                  {inferred && (
+                                    <span
+                                      style={{
+                                        color: '#e7b85c',
+                                        fontSize: '12px',
+                                        marginLeft: '7px',
+                                      }}
+                                    >
+                                      (Inferred)
+                                    </span>
+                                  )}
+                                </strong>
+                              </div>
+                            );
+                          })}
+
+                          {item.inferredFields &&
+                            item.inferredFields.length > 0 && (
+                              <p
+                                style={{
+                                  marginTop: '12px',
+                                  fontSize: '13px',
+                                  color: '#e7b85c',
+                                }}
+                              >
+                                Inferred fields:{' '}
+                                {item.inferredFields.join(', ')}
+                              </p>
+                            )}
+                        </div>
+                      ))}
+
+                      <button
+                        className="primary-button"
+                        onClick={importParsedWorkloads}
+                        disabled={
+                          workloads.length + parsedWorkloads.length > 20
+                        }
+                        style={{ width: '100%' }}
+                      >
+                        Import Reviewed Workloads
+                      </button>
+
+                      <button
+                        className="secondary-button"
+                        onClick={() => {
+                          setParsedWorkloads([]);
+                          setParseError('');
+                          setParseMessage('Parser results discarded.');
+                        }}
+                        style={{ width: '100%', marginTop: '10px' }}
+                      >
+                        Discard Results
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* MANUAL WORKLOAD ENTRY */}
                 <div
                   style={{
                     display: 'flex',
@@ -970,7 +1430,7 @@ function App() {
                     marginBottom: '20px',
                   }}
                 >
-                  <strong>Workload lines ({workloads.length}/20)</strong>
+                  <strong>Manual Workload Lines ({workloads.length}/20)</strong>
 
                   <button
                     className="secondary-button"
@@ -1180,6 +1640,57 @@ function App() {
                   </p>
                 </div>
 
+                <div className="analytics-box">
+                  <h3 className="analytics-heading">
+                    Optional Optimization Simulation
+                  </h3>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '12px',
+                      cursor: 'pointer',
+                      lineHeight: 1.7,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={simulateCommittedCapacity}
+                      onChange={(e) => {
+                        setSimulateCommittedCapacity(e.target.checked);
+                        setResult(null);
+                        setError('');
+                      }}
+                      style={{
+                        width: '20px',
+                        height: '20px',
+                        marginTop: '4px',
+                        flexShrink: 0,
+                        accentColor: '#39dcb5',
+                      }}
+                    />
+
+                    <span>
+                      <strong>Simulate committed-capacity discount</strong>
+                      <br />
+                      Include an illustrative 20% discount on the remaining
+                      spend. This is a simulation, not a provider quote.
+                    </span>
+                  </label>
+
+                  <p
+                    style={{
+                      fontSize: '14px',
+                      color: '#aab7c9',
+                      marginTop: '15px',
+                    }}
+                  >
+                    Disabled by default. Enable it only to compare a
+                    hypothetical committed-capacity scenario.
+                  </p>
+                </div>
+
                 {error && <p className="error-message">{error}</p>}
 
                 <button
@@ -1206,7 +1717,8 @@ function App() {
                     Output Cost: {formatCurrency(result.summary.outputCost)}
                   </p>
                   <h2>
-                    Baseline Monthly: {formatCurrency(result.summary.monthlyCost)}
+                    Baseline Monthly:{' '}
+                    {formatCurrency(result.summary.monthlyCost)}
                   </h2>
                   <h3>
                     Baseline Yearly: {formatCurrency(result.summary.yearlyCost)}
@@ -1327,6 +1839,7 @@ function App() {
                             <span>{label}</span>
                             <strong>{formatCurrency(Number(amount))}</strong>
                           </div>
+
                           <div className="chart-track">
                             <div
                               className="chart-bar"
@@ -1364,7 +1877,8 @@ function App() {
                           }}
                         >
                           <h3 style={{ color: '#39dcb5', marginBottom: '12px' }}>
-                            Workload {index + 1}: {line.model || workload?.model}
+                            Workload {index + 1}:{' '}
+                            {line.model || workload?.model}
                           </h3>
 
                           <p>Provider: {line.provider || workload?.provider}</p>
@@ -1388,19 +1902,25 @@ function App() {
                               <h4 style={{ color: '#39dcb5' }}>
                                 Optimization Recommendation
                               </h4>
-                              <p>
-                                Original model: {optimized.originalModel}
-                              </p>
+
+                              <p>Original model: {optimized.originalModel}</p>
                               <p>
                                 Recommended model: {optimized.recommendedModel}
                               </p>
-                              <p>
-                                Model tier: {optimized.tier}
-                              </p>
+                              {optimized.recommendedProvider && (
+                                <p>
+                                  Recommended provider:{' '}
+                                  {optimized.recommendedProvider}
+                                </p>
+                              )}
+                              <p>Model tier: {optimized.tier}</p>
 
                               {optimized.routingModel && (
                                 <p>
                                   Routing alternative: {optimized.routingModel}
+                                  {optimized.routingProvider
+                                    ? ` (${optimized.routingProvider})`
+                                    : ''}
                                 </p>
                               )}
 
@@ -1507,16 +2027,20 @@ function App() {
                       </h3>
 
                       <p>
-                        Prompt caching: {result.optimizationAssumptions.cacheDiscount}
+                        Prompt caching:{' '}
+                        {result.optimizationAssumptions.cacheDiscount}
                       </p>
                       <p>
-                        Batch processing: {result.optimizationAssumptions.batchDiscount}
+                        Batch processing:{' '}
+                        {result.optimizationAssumptions.batchDiscount}
                       </p>
                       <p>
-                        Traffic routing: {result.optimizationAssumptions.routingShare}
+                        Traffic routing:{' '}
+                        {result.optimizationAssumptions.routingShare}
                       </p>
                       <p>
-                        Committed capacity: {result.optimizationAssumptions.committedCapacity}
+                        Committed capacity:{' '}
+                        {result.optimizationAssumptions.committedCapacity}
                       </p>
 
                       <h4 style={{ marginTop: '15px', color: '#39dcb5' }}>
@@ -1536,9 +2060,7 @@ function App() {
                   )}
 
                   <div className="analytics-box">
-                    <h3 className="analytics-heading">
-                      Smart Cost Analysis
-                    </h3>
+                    <h3 className="analytics-heading">Smart Cost Analysis</h3>
 
                     <p>
                       Generate observations about your workload configuration
@@ -1569,7 +2091,13 @@ function App() {
                     </button>
                   </div>
 
-                  <p style={{ fontSize: '12px', lineHeight: 1.7, marginTop: '15px' }}>
+                  <p
+                    style={{
+                      fontSize: '12px',
+                      lineHeight: 1.7,
+                      marginTop: '15px',
+                    }}
+                  >
                     Pricing and optimization discounts are provisional
                     illustrative estimates. Actual caching, batch, routing,
                     and committed-capacity eligibility and discounts vary by
