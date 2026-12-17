@@ -1,75 +1,135 @@
-# React + TypeScript + Vite
+# TokenWise – AI Cost Optimizer
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+**Understand AI Costs. Optimize Smarter.**
 
-Currently, two official plugins are available:
+TokenWise is an AI-powered LLM cost optimization platform that helps developers and businesses estimate, compare, and optimize their monthly spending across different AI model providers.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Live Demo
 
-## React Compiler
+- **Frontend:** https://token-wise-eight.vercel.app
+- **Backend API:** https://tokenwise-jydz.onrender.com
+- **GitHub Repository:** https://github.com/123456783-code/TokenWise
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Features
 
-## Expanding the ESLint configuration
+- **Multi-provider model catalogue:** Compare models from OpenAI, Anthropic, Google, Mistral, DeepSeek, and Groq.
+- **LLM cost calculator:** Estimate monthly and yearly AI API expenses.
+- **Multi-workload analysis:** Calculate costs across multiple workloads.
+- **AI workload intake:** Convert natural-language workload descriptions into structured inputs, with local fallback support.
+- **Cost optimization:** Explore model downgrades, prompt caching, batch processing, traffic routing, and committed-capacity scenarios.
+- **PDF export:** Export cost analysis reports.
+- **Responsive interface:** Dark-themed dashboard with a modern, responsive design.
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+## Tech Stack
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+### Frontend
+- React
+- TypeScript
+- Vite
+- CSS
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+### Backend
+- Node.js
+- Express.js
+- TypeScript
+- OpenAI API
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+### Tools and Deployment
+- Git and GitHub
+- ESLint
+- Node.js Test Runner
+- Vercel (Frontend)
+- Render (Backend)
 
+## Architecture
+
+TokenWise uses a React frontend connected to an Express backend through REST APIs.
+
+The AI integration assists with workload intake, while cost calculations are handled by a deterministic backend cost engine.
+
+## Getting Started
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/123456783-code/TokenWise.git
+cd TokenWise
 ```
 
-You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
+### 2. Install dependencies
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```bash
+npm install
 ```
+
+### 3. Configure environment variables
+
+Create `server/.env` and configure:
+
+```env
+PORT=5000
+OPENAI_API_KEY=your_api_key_here
+```
+
+Never commit your actual API key.
+
+### 4. Start the backend
+
+```bash
+npm run server
+```
+
+### 5. Start the frontend
+
+Open another terminal:
+
+```bash
+npm run dev
+```
+
+## Testing and Build
+
+Run automated tests:
+
+```bash
+npm test
+```
+
+Run ESLint:
+
+```bash
+npm run lint
+```
+
+Create a production build:
+
+```bash
+npm run build
+```
+
+## API Endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `/api/health` | Backend health check |
+| `/api/models` | Retrieve model catalogue |
+| `/api/calculate` | Calculate workload cost |
+| `/api/calculate-workloads` | Analyze multiple workloads |
+| `/api/parse-workloads` | Parse workload descriptions |
+| `/api/ai-analysis` | Generate AI-assisted analysis |
+| `/api/ai-usage` | Check AI usage information |
+
+## Optimization Disclaimer
+
+Optimization savings are illustrative estimates based on configurable assumptions. Actual provider pricing, caching eligibility, batch discounts, and model performance may vary. Verify current provider pricing and test model quality before making purchasing decisions.
+
+## Author
+
+**Anagha Suryawanshi**
+
+- GitHub: https://github.com/123456783-code
+- LinkedIn: https://linkedin.com/in/anagha-suryawanshi-25688a268
+
+---
+
+**Built with React, TypeScript, Node.js, and AI.**
