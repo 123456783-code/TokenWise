@@ -2,8 +2,102 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import OpenAI from "openai";
+import fs from "node:fs";
+import path from "node:path";
 
 dotenv.config({ path: "server/.env" });
+
+const openai = process.env.OPENAI_API_KEY
+  ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
+  : null;
+
+const AI_MODEL = "gpt-4o-mini";
+const AI_DAILY_LIMIT_USD = 5;
+const AI_RESERVATION_USD = 0.005;
+const AI_INPUT_PRICE_PER_MILLION = 0.15;
+const AI_OUTPUT_PRICE_PER_MILLION = 0.6;
+const AI_USAGE_FILE = path.join(process.cwd(), "server", "data", "ai-usage.json");
+
+type AIUsageLedger = {
+  date: string;
+  spent: number;
+  reservations: Record<string, number>;
+};
+
+function utcDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function readAIUsage(): AIUsageLedger {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(AI_USAGE_FILE, "utf8")) as AIUsageLedger;
+    if (
+      parsed.date === utcDate() &&
+      typeof parsed.spent === "number" &&
+      parsed.spent >= 0 &&
+      parsed.reservations &&
+      typeof parsed.reservations === "object"
+    ) {
+      return parsed;
+    }
+  } catch {
+    // A missing ledger is a fresh daily ledger.
+  }
+
+  return { date: utcDate(), spent: 0, reservations: {} };
+}
+
+function writeAIUsage(ledger: AIUsageLedger): void {
+  fs.mkdirSync(path.dirname(AI_USAGE_FILE), { recursive: true });
+  const temporaryFile = `${AI_USAGE_FILE}.tmp`;
+  fs.writeFileSync(temporaryFile, JSON.stringify(ledger, null, 2), "utf8");
+  fs.renameSync(temporaryFile, AI_USAGE_FILE);
+}
+
+function reservedAIUsage(ledger: AIUsageLedger): number {
+  return Object.values(ledger.reservations).reduce((total, value) => total + value, 0);
+}
+
+function reserveAIUsage(): string | null {
+  const ledger = readAIUsage();
+  if (ledger.spent + reservedAIUsage(ledger) + AI_RESERVATION_USD > AI_DAILY_LIMIT_USD) {
+    return null;
+  }
+
+  const reservationId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  ledger.reservations[reservationId] = AI_RESERVATION_USD;
+  writeAIUsage(ledger);
+  return reservationId;
+}
+
+function settleAIUsage(reservationId: string, actualCost: number): void {
+  const ledger = readAIUsage();
+  if (!(reservationId in ledger.reservations)) return;
+
+  delete ledger.reservations[reservationId];
+  ledger.spent = round(ledger.spent + Math.max(0, actualCost), 8);
+  writeAIUsage(ledger);
+}
+
+function getAIUsageSummary() {
+  const ledger = readAIUsage();
+  const reserved = reservedAIUsage(ledger);
+  return {
+    spent: round(ledger.spent, 6),
+    reserved: round(reserved, 6),
+    limit: AI_DAILY_LIMIT_USD,
+    remaining: round(Math.max(0, AI_DAILY_LIMIT_USD - ledger.spent - reserved), 6),
+    date: ledger.date,
+  };
+}
+
+function estimateOpenAICost(inputTokens: number, outputTokens: number): number {
+  return (
+    (inputTokens / 1_000_000) * AI_INPUT_PRICE_PER_MILLION +
+    (outputTokens / 1_000_000) * AI_OUTPUT_PRICE_PER_MILLION
+  );
+}
 
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
@@ -150,6 +244,8 @@ const qualityRequirements = [
 const OPTIMIZATION = {
   routingShare: 0.2,
   capacityDiscount: 0.2,
+  cacheDiscount: 0.5,
+  batchDiscount: 0.5,
 };
 
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
@@ -598,6 +694,7 @@ function detectQuality(text: string): string {
   return "Good enough is fine";
 }
 
+
 function parseWorkloadDescription(description: string): {
   workload: Workload;
   inferredFields: string[];
@@ -606,8 +703,8 @@ function parseWorkloadDescription(description: string): {
   const inferredFields: string[] = [];
 
   const requests = extractNumber(text, [
-    /([\d,]+(?:\.\d+)?)\s*(?:million|m)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
-    /([\d,]+(?:\.\d+)?)\s*(?:thousand|k)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
+    /([\d,.]+)\s*(?:million|m)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
+    /([\d,.]+)\s*(?:thousand|k)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
     /([\d,]+)\s*(?:monthly\s*)?(?:requests|reqs|calls)/i,
     /(?:requests|reqs|calls)\s*(?:per month|monthly)?\s*(?:of|:)?\s*([\d,]+)/i,
   ]);
@@ -638,12 +735,14 @@ function parseWorkloadDescription(description: string): {
   if (outputTokens === null) inferredFields.push("outputTokens");
 
   const repeatedPrefixPercent = extractNumber(text, [
-    /([\d.]+)\s*%\s*(?:repeated\s*)?(?:prefix|prompt)/i,
-    /(?:repeated\s*prefix|prefix\s*reuse)\s*(?:of|:|is|around)?\s*([\d.]+)\s*%?/i,
+    /([\d.]+)\s*%\s*(?:of\s+)?(?:prompts?\s+)?(?:have\s+)?(?:repeated\s*)?(?:prefix(?:es)?|prompt\s+reuse)/i,
+    /([\d.]+)\s*percent\s*(?:of\s+)?(?:prompts?\s+)?(?:have\s+)?(?:repeated\s*)?(?:prefix(?:es)?|prompt\s+reuse)/i,
+    /(?:repeated\s*prefix(?:es)?|prefix\s*reuse)\s*(?:of|:|is|around)?\s*([\d.]+)\s*%?/i,
   ]);
 
   const batchEligiblePercent = extractNumber(text, [
-    /([\d.]+)\s*%\s*(?:batch\s*eligible|eligible\s*for\s*batch)/i,
+    /([\d.]+)\s*%\s*(?:of\s+)?(?:requests?\s+)?(?:are\s+)?(?:batch\s*eligible|eligible\s+for\s+batch)/i,
+    /([\d.]+)\s*percent\s*(?:of\s+)?(?:requests?\s+)?(?:are\s+)?(?:batch\s*eligible|eligible\s+for\s+batch)/i,
     /(?:batch\s*eligible|batch\s*processing)\s*(?:of|:|is|around)?\s*([\d.]+)\s*%?/i,
   ]);
 
@@ -682,6 +781,7 @@ function parseWorkloadDescription(description: string): {
   };
 }
 
+
 // --------------------------------------------------
 // HEALTH CHECKS
 // --------------------------------------------------
@@ -694,23 +794,22 @@ app.get("/api/health", (_req, res) => {
   res.json({
     success: true,
     message: "TokenWise API is working!",
-    aiMode: "Free local rule-based processing",
+    aiMode: openai
+      ? `OpenAI ${AI_MODEL} with local fallback`
+      : "Free local rule-based processing (API key not configured)",
   });
 });
-
-// Local processing status. No API usage or billing.
 
 app.get("/api/ai-usage", (_req, res) => {
   res.json({
     success: true,
-    mode: "local",
-    message: "TokenWise uses local rule-based processing. No external AI API is called.",
-    usage: {
-      spent: 0,
-      reserved: 0,
-      limit: 0,
-      remaining: 0,
-    },
+    mode: openai ? "openai-with-local-fallback" : "local",
+    message: openai
+      ? `Natural-language intake can use ${AI_MODEL}; local fallback is available.`
+      : "TokenWise uses local rule-based processing because OPENAI_API_KEY is not configured.",
+    usage: openai
+      ? getAIUsageSummary()
+      : { spent: 0, reserved: 0, limit: 0, remaining: 0, date: utcDate() },
     rateLimit: {
       requests: RATE_LIMIT_MAX_REQUESTS,
       windowMinutes: RATE_LIMIT_WINDOW_MS / 60000,
@@ -928,13 +1027,14 @@ app.post("/api/calculate-workloads", (req, res) => {
 // FREE NATURAL-LANGUAGE WORKLOAD INTAKE
 // --------------------------------------------------
 
-app.post("/api/parse-workloads", (req, res) => {
+app.post("/api/parse-workloads", async (req, res) => {
+  let reservationId: string | null = null;
+
   try {
     if (!checkRateLimit(getClientIP(req))) {
       return res.status(429).json({
         success: false,
-        message:
-          "Request limit reached. Please wait 15 minutes before trying again.",
+        message: "Request limit reached. Please wait 15 minutes before trying again.",
       });
     }
 
@@ -952,9 +1052,124 @@ app.post("/api/parse-workloads", (req, res) => {
       });
     }
 
-    const parsed = parseWorkloadDescription(description.trim());
-    const validationError = validateWorkload(parsed.workload);
+    const localParsed = parseWorkloadDescription(description.trim());
 
+    if (openai) {
+      reservationId = reserveAIUsage();
+
+      if (reservationId) {
+        try {
+          const completion = await openai.chat.completions.create({
+            model: AI_MODEL,
+            temperature: 0,
+            max_tokens: 700,
+            response_format: { type: "json_object" },
+            messages: [
+              {
+                role: "system",
+                content: `Extract one AI workload from the user's description. Return only a JSON object with these keys: provider, model, requests, inputTokens, outputTokens, taskType, qualityRequirement, repeatedPrefixPercent, batchEligiblePercent. Use null for any value not explicitly supported by the description. Do not invent numbers. provider and model must match this catalogue exactly: ${Object.entries(modelCatalog)
+                  .map(([name, details]) => `${details.provider}: ${name}`)
+                  .join("; ")}. taskType must be one of: ${taskTypes.join("; ")}. qualityRequirement must be one of: ${qualityRequirements.join("; ")}. Percentages must be numbers from 0 to 100. Requests and token counts must be non-negative numbers. Interpret values such as 10k as 10000 and 2 million as 2000000.`,
+              },
+              { role: "user", content: description.trim() },
+            ],
+          });
+
+          const responseText = completion.choices[0]?.message?.content;
+          if (!responseText) throw new Error("OpenAI returned an empty extraction.");
+
+          const extracted = JSON.parse(responseText) as Record<string, unknown>;
+          const base = localParsed.workload;
+          const model =
+            typeof extracted.model === "string" && modelCatalog[extracted.model]
+              ? extracted.model
+              : base.model;
+          const provider = modelCatalog[model].provider;
+
+          const numberOrFallback = (value: unknown, fallback: number) =>
+            typeof value === "number" && Number.isFinite(value) ? value : fallback;
+
+          const allowedTask =
+            typeof extracted.taskType === "string" && taskTypes.includes(extracted.taskType)
+              ? extracted.taskType
+              : base.taskType;
+          const allowedQuality =
+            typeof extracted.qualityRequirement === "string" &&
+            qualityRequirements.includes(extracted.qualityRequirement)
+              ? extracted.qualityRequirement
+              : base.qualityRequirement;
+
+          const workload: Workload = {
+            id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            provider,
+            model,
+            requests: numberOrFallback(extracted.requests, base.requests),
+            inputTokens: numberOrFallback(extracted.inputTokens, base.inputTokens),
+            outputTokens: numberOrFallback(extracted.outputTokens, base.outputTokens),
+            taskType: allowedTask,
+            qualityRequirement: allowedQuality,
+            repeatedPrefixPercent: numberOrFallback(
+              extracted.repeatedPrefixPercent,
+              base.repeatedPrefixPercent
+            ),
+            batchEligiblePercent: numberOrFallback(
+              extracted.batchEligiblePercent,
+              base.batchEligiblePercent
+            ),
+          };
+
+          const validationError = validateWorkload(workload);
+          if (validationError) {
+            throw new Error(`Extracted workload failed validation: ${validationError}`);
+          }
+
+          const usage = completion.usage;
+          const actualCost = usage
+            ? estimateOpenAICost(usage.prompt_tokens, usage.completion_tokens)
+            : AI_RESERVATION_USD;
+          settleAIUsage(reservationId, actualCost);
+          reservationId = null;
+
+          const inferredFields = Object.entries({
+            model: extracted.model,
+            requests: extracted.requests,
+            inputTokens: extracted.inputTokens,
+            outputTokens: extracted.outputTokens,
+            repeatedPrefixPercent: extracted.repeatedPrefixPercent,
+            batchEligiblePercent: extracted.batchEligiblePercent,
+          })
+            .filter(([, value]) => value === null || value === undefined)
+            .map(([key]) => key);
+
+          return res.json({
+            success: true,
+            workloads: [workload],
+            inferredFields: [
+              {
+                workloadId: workload.id,
+                fields: [...new Set([...localParsed.inferredFields, ...inferredFields])],
+                needsReview: true,
+              },
+            ],
+            message:
+              "Description processed with OpenAI. Review extracted and inferred fields before calculating costs.",
+            processingMode: `OpenAI ${AI_MODEL}`,
+            aiUsage: getAIUsageSummary(),
+          });
+        } catch (error) {
+          if (reservationId) {
+            settleAIUsage(reservationId, AI_RESERVATION_USD);
+            reservationId = null;
+          }
+          console.error(
+            "OpenAI workload extraction failed; using local parser:",
+            error instanceof Error ? error.message : "Unknown error"
+          );
+        }
+      }
+    }
+
+    const validationError = validateWorkload(localParsed.workload);
     if (validationError) {
       return res.status(422).json({
         success: false,
@@ -965,21 +1180,32 @@ app.post("/api/parse-workloads", (req, res) => {
 
     return res.json({
       success: true,
-      workloads: [parsed.workload],
+      workloads: [localParsed.workload],
       inferredFields: [
         {
-          workloadId: parsed.workload.id,
-          fields: parsed.inferredFields,
-          needsReview: parsed.inferredFields.length > 0,
+          workloadId: localParsed.workload.id,
+          fields: localParsed.inferredFields,
+          needsReview: localParsed.inferredFields.length > 0,
         },
       ],
-      message:
-        "Description processed locally. Review inferred fields and confirm the values before calculating costs.",
+      message: openai
+        ? "OpenAI was unavailable or the daily AI budget was reached. Description processed locally; review inferred fields."
+        : "Description processed locally. Review inferred fields and confirm the values before calculating costs.",
       processingMode: "Local rule-based parser",
+      aiFallbackReason: openai
+        ? "OpenAI request failed or the daily AI spending limit was reached."
+        : "OPENAI_API_KEY is not configured.",
+      aiUsage: openai ? getAIUsageSummary() : undefined,
     });
   } catch (error) {
-    console.error("Local workload parsing error:", error);
-
+    if (reservationId) {
+      try {
+        settleAIUsage(reservationId, AI_RESERVATION_USD);
+      } catch {
+        // Preserve the API error response if usage-ledger cleanup also fails.
+      }
+    }
+    console.error("Workload parsing error:", error);
     return res.status(500).json({
       success: false,
       message: "Unable to process the description. You can enter workloads manually.",
@@ -1124,5 +1350,10 @@ app.post("/api/ai-analysis", (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`TokenWise server running on port ${PORT}`);
-  console.log("Processing mode: Free local rule-based processing");
+  console.log(
+    openai
+      ? `Processing mode: OpenAI ${AI_MODEL} with local fallback (daily cap $${AI_DAILY_LIMIT_USD})`
+      : "Processing mode: Free local rule-based processing (OPENAI_API_KEY not configured)"
+  );
 });
+

@@ -1,57 +1,58 @@
-# TokenWise Test Plan
+# TokenWise Test Results
 
-## 1. Frontend and API Tests
+## 1. Automated API Tests
 
 | Test | Expected Result | Status |
 |---|---|---|
-| Frontend production build | Build completes successfully | Passed |
-| Backend health endpoint | Returns healthy status | Verify |
-| Model catalogue | Returns available models | Verify |
-| Single workload calculation | Returns cost results | Passed |
-| Multiple workload calculation | Returns combined cost results | Passed |
-| Natural-language parsing | Returns structured workload data | Passed |
-| Inferred field indicators | Displays inferred fields | Passed |
-| PDF export | Downloads calculation report | Passed |
+| Health endpoint | Returns HTTP 200 | Passed |
+| Model catalogue | Returns available models | Passed |
+| GPT-4o input cost | Calculates $25 | Passed |
+| GPT-4o output cost | Calculates $50 | Passed |
+| Monthly and yearly cost | Calculates $75 and $900 | Passed |
+| Negative token values | Rejects invalid input | Passed |
+| Unsupported model | Rejects invalid input | Passed |
+| Empty workload description | Returns HTTP 400 | Passed |
+
+**Automated test result: 8 passed, 0 failed.**
+
+Run tests with `npm test` while the backend is running.
 
 ## 2. Cost Engine Tests
 
-| Test | Expected Result | Status |
-|---|---|---|
-| Input token cost | Correct input cost | Pending |
-| Output token cost | Correct output cost | Pending |
-| Total cost | Input plus output cost | Pending |
-| Model downgrade | Selects an eligible cheaper model | Pending |
-| Savings percentage | Calculates savings correctly | Pending |
+| Test | Status |
+|---|---|
+| Input token cost | Passed |
+| Output token cost | Passed |
+| Total monthly cost | Passed |
+| Model downgrade | Pending |
+| Savings percentage | Pending |
 
-## 3. Input Validation Tests
+## 3. AI Intake Validation
 
-| Test | Expected Result | Status |
-|---|---|---|
-| Negative token values | Rejects invalid input | Pending |
-| Invalid model | Rejects unsupported model | Pending |
-| Invalid provider | Rejects unsupported provider | Pending |
-| Empty workload description | Returns validation error | Pending |
+| Test | Status |
+|---|---|
+| Valid structured workload | Pending |
+| Invalid model in AI output | Pending |
+| Missing workload fields | Pending |
+| OpenAI extraction end-to-end | Not verified |
 
-## 4. AI Intake Validation Tests
+## 4. Reliability and Security
 
-| Test | Expected Result | Status |
-|---|---|---|
-| Valid structured workload | Accepts valid workload data | Pending |
-| Invalid model in AI output | Rejects invalid model | Pending |
-| Missing workload fields | Applies documented defaults | Pending |
+| Check | Status |
+|---|---|
+| API health endpoint | Passed |
+| Rate limiting | Pending |
+| Request size restriction | Pending |
+| Environment files excluded from Git | Pending |
+| Local parsing fallback | Pending |
 
-## 5. Reliability and Security Tests
+## 5. Manual Verification
 
-- Verify API rate limiting.
-- Verify request size restrictions.
-- Confirm environment files are excluded from Git.
-- Verify local parsing fallback.
+- Frontend production build: Passed
+- ESLint: Passed
+- Dashboard and calculator: Manually tested
+- PDF export: Previously manually tested
+- OpenAI connection and health status: Passed
+- OpenAI workload extraction: Validation issue remains unresolved
 
-## 6. Current Testing Notes
-
-The frontend production build completed successfully.
-Manual testing confirmed workload parsing, inferred-field display, multi-workload calculations, and PDF export.
-
-Tests marked Pending must be executed before claiming full test coverage.
-
-The current backend uses a local rule-based parser. OpenAI-powered intake has not yet been verified.
+Only tests explicitly marked Passed have been verified.
